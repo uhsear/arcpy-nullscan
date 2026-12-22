@@ -26,6 +26,14 @@ and is never flagged, so a domain that deliberately holds 99999 stays clean.
 dropped leading zeros) and values outside the domain. --max-placeholder-pct
 FIELD=PCT refuses on them the way --max-null-pct refuses on NULLs.
 
+A shape can be present and still useless. --geometry reads every shape:
+
+    python nullscan.py data.gdb\\roads --geometry
+
+It counts the NULL shapes, lines with no length, polygons with no area and
+multipart features, with sample object IDs. A dataset scan exits 3 when a shape
+is NULL or has no points, no length or no area. Multipart is only reported.
+
 Notes that change what you see:
   * Output goes through arcpy.AddMessage, which covers the Python window, script
     tools and standalone runs. Adding print() alongside it double-prints every
@@ -92,6 +100,10 @@ NO_PLACEHOLDER = {"OID", "GlobalID"}
 
 # The three placeholder-tier counts a scan result carries, beside nulls/blanks.
 PLACEHOLDER_KINDS = ("placeholder", "nearmiss", "offdomain")
+
+# What --geometry counts, and how many object IDs it prints per kind.
+SHAPE_KINDS = ("null", "no points", "no length", "no area", "multipart")
+SHAPE_SAMPLES = 5
 
 # The largest finite 32-bit float. struct.pack("f") raises OverflowError past it
 # on some Python versions and returns infinity on others, so the test is explicit.
@@ -280,6 +292,38 @@ def classify_value(value, tokens, domain, check_domains, single=False):
     return "", ""
 
 
+def shape_kind(shape):
+    """What is odd about one arcpy geometry: "" when nothing is. A polygon
+    whose ring runs the wrong way can have a negative area, hence <= 0."""
+    if shape.pointCount == 0:
+        return "no points"
+    if shape.type == "polyline" and shape.length <= 0:
+        return "no length"
+    if shape.type == "polygon" and shape.area <= 0:
+        return "no area"
+    if shape.type in ("polyline", "polygon") and shape.partCount > 1:
+        return "multipart"
+    return ""
+
+
+def judge_shapes(res):
+    """The refusal reasons of a --geometry dataset scan."""
+    if res["error"]:
+        return []
+    if not res["shapes"]:
+        return ["REFUSED: --geometry was asked for, and this dataset has no "
+                "geometry column"]
+    if not res["rows"]:
+        return ["REFUSED: the dataset holds no rows, so no shape was checked"]
+    bad = [(kind, found[0]) for kind, found in res["shapes"].items()
+           if kind != "multipart" and found[0]]
+    if not bad:
+        return []
+    return ["REFUSED: %d feature(s) have no usable shape (%s)"
+            % (sum(n for _, n in bad), ", ".join("%d %s" % (n, kind)
+                                                 for kind, n in bad))]
+
+
 def null_fraction(affected, rows):
     """Share of rows where a field is NULL or blank. None when there are no
     rows, because 0 of 0 is not 0 percent clean, it is unknown."""
@@ -412,10 +456,18 @@ def render(res):
                ("placeholder", res.get("placeholder") or {}),
                ("near-miss", res.get("nearmiss") or {}),
                ("off-domain", res.get("offdomain") or {})]
+    shapes = [(kind, found) for kind, found in (res.get("shapes") or {}).items()
+              if found[0]]
+    for kind, (count, ids) in shapes:
+        lines.append("    %-*s%7d %s  (OID %s%s)" % (
+            NAME_WIDTH, "shapes", count, kind, ", ".join(str(i) for i in ids),
+            ", ..." if count > len(ids) else ""))
     names = set()
     for _, counts in counted:
         names |= set(counts)
     if not names:
+        if shapes:
+            return lines
         lines.append("    clean")
         return lines
     for name in sorted(names):
@@ -464,9 +516,24 @@ def _read_domains(arcpy, path, fields):
     return out, ""
 
 
-def scan(source, label, arcpy=None, tokens=None, check_domains=False):
+def _read_shapes(arcpy, source):
+    """{kind: [count, sample object IDs]} over every shape of a source."""
+    kinds = dict((kind, [0, []]) for kind in SHAPE_KINDS)
+    with arcpy.da.SearchCursor(source, ["OID@", "SHAPE@"]) as cur:
+        for oid, shape in cur:
+            kind = "null" if shape is None else shape_kind(shape)
+            if kind:
+                kinds[kind][0] += 1
+                if len(kinds[kind][1]) < SHAPE_SAMPLES:
+                    kinds[kind][1].append(oid)
+    return kinds
+
+
+def scan(source, label, arcpy=None, tokens=None, check_domains=False,
+         geometry=False):
     """Count NULLs, blanks and rows for one layer or table, plus the
-    placeholder tier when tokens or check_domains ask for it. Returns a dict.
+    placeholder tier when tokens or check_domains ask for it, and the odd
+    shapes when geometry does. Returns a dict.
 
     arcpy is only passed by the self-test, which hands in a stand-in."""
     arcpy = arcpy or _import_arcpy()
@@ -475,7 +542,7 @@ def scan(source, label, arcpy=None, tokens=None, check_domains=False):
            "fields": [], "unscanned": [], "nullblind": [], "note": "",
            "error": "",
            "placeholder": {}, "nearmiss": {}, "offdomain": {},
-           "examples": {}, "examined": []}
+           "examples": {}, "examined": [], "shapes": {}}
 
     try:
         fields = arcpy.ListFields(source)
@@ -552,7 +619,20 @@ def scan(source, label, arcpy=None, tokens=None, check_domains=False):
     shape_field = next((f.name for f in fields
                         if f.type == "Geometry" and f.isNullable), None)
     geom_checked = False
-    if shape_field:
+    # A shapefile's shape column reports isNullable=False and rejects IS NULL,
+    # yet its shapes can be NULL. Reading them is the only way to know.
+    any_shape = next((f.name for f in fields if f.type == "Geometry"), None)
+    if geometry and any_shape:
+        shape_field = any_shape
+        try:
+            out["shapes"] = _read_shapes(arcpy, source)
+        except Exception as exc:
+            out["error"] = "shapes not read (%s: %s)" % (type(exc).__name__, exc)
+            return out
+        if out["shapes"]["null"][0]:
+            out["nulls"][shape_field] = out["shapes"]["null"][0]
+        geom_checked = True
+    elif shape_field:
         try:
             where = "%s IS NULL" % arcpy.AddFieldDelimiters(source, shape_field)
             with arcpy.da.SearchCursor(source, ["OID@"], where_clause=where) as cur:
@@ -644,7 +724,8 @@ def report(line, arcpy=None):
     (arcpy or _import_arcpy()).AddMessage(line)
 
 
-def scan_project(aprx_path, tokens=None, check_domains=False, arcpy=None):
+def scan_project(aprx_path, tokens=None, check_domains=False, arcpy=None,
+                 geometry=False):
     """Report every layer and table of a Pro project. Returns an exit code."""
     arcpy = arcpy or _import_arcpy()
     try:
@@ -666,12 +747,14 @@ def scan_project(aprx_path, tokens=None, check_domains=False, arcpy=None):
 
     flagged = 0
     pflagged = 0
+    oddshapes = 0
     unread = 0
     seen = set()
     for m in maps:
         report("\n%s\nMap: %s\n%s" % ("=" * 64, m.name, "=" * 64), arcpy)
         for source, label in collect(m):
-            res = scan(source, label, arcpy, tokens, check_domains)
+            res = scan(source, label, arcpy, tokens, check_domains, geometry)
+            oddshapes += any(n for n, _ in res["shapes"].values())
             seen.update(res["fields"])
             if res["error"]:
                 unread += 1
@@ -686,6 +769,9 @@ def scan_project(aprx_path, tokens=None, check_domains=False, arcpy=None):
     if tokens or check_domains:
         report("%d layer(s) or table(s) with placeholder, near-miss or "
                "off-domain values." % pflagged, arcpy)
+    if geometry:
+        report("%d layer(s) with NULL, empty or multipart shapes." % oddshapes,
+               arcpy)
     for name in unknown_declared(tokens or {}, seen):
         report("~ --placeholder names %s, which no scanned layer or table has. "
                "A joined field is listed under a qualified name such as "
@@ -698,16 +784,17 @@ def scan_project(aprx_path, tokens=None, check_domains=False, arcpy=None):
 
 
 def scan_dataset(path, limits, plimits=None, tokens=None, check_domains=False,
-                 arcpy=None):
+                 arcpy=None, geometry=False):
     """Report one feature class or table, and refuse when a --max-null-pct or
-    --max-placeholder-pct limit is exceeded. Returns an exit code."""
+    --max-placeholder-pct limit is exceeded, or --geometry finds a shape that
+    is NULL or empty. Returns an exit code."""
     arcpy = arcpy or _import_arcpy()
     if not arcpy.Exists(path):
         report("Not a project, feature class or table: %s" % path, arcpy)
         return 2
 
     res = scan(path, os.path.basename(path.rstrip("\\/")) or path, arcpy,
-               tokens, check_domains)
+               tokens, check_domains, geometry)
     for line in render(res):
         report(line, arcpy)
     for name in unknown_declared(tokens or {}, res["fields"]):
@@ -715,6 +802,8 @@ def scan_dataset(path, limits, plimits=None, tokens=None, check_domains=False,
                "have" % name, arcpy)
 
     reasons = judge(res, limits) + judge_placeholders(res, plimits)
+    if geometry:
+        reasons += judge_shapes(res)
     if res["error"]:
         # Exit 4, not 0 and not 3: the tool could not read the source, which is
         # neither a clean run nor a broken limit.
@@ -722,7 +811,7 @@ def scan_dataset(path, limits, plimits=None, tokens=None, check_domains=False,
                                   "was checked. Exit code 4."]:
             report(reason, arcpy)
         return 4
-    if not limits and not plimits:
+    if not limits and not plimits and not geometry:
         return 0
     report("", arcpy)
     if reasons:
@@ -733,6 +822,8 @@ def scan_dataset(path, limits, plimits=None, tokens=None, check_domains=False,
         report("VERDICT: within every --max-null-pct limit.", arcpy)
     if plimits:
         report("VERDICT: within every --max-placeholder-pct limit.", arcpy)
+    if geometry:
+        report("VERDICT: every feature has a shape with a size.", arcpy)
     return 0
 
 
@@ -761,7 +852,9 @@ class _Data(object):
     """One fake dataset. rows hold one value per field, in field order."""
 
     def __init__(self, fields, rows=(), geom_nulls=0, where_error=False,
-                 cursor_error=None, count_error=None, describe_error=None):
+                 cursor_error=None, count_error=None, describe_error=None,
+                 shapes=()):
+        self.shapes = shapes
         self.fields = list(fields)
         self.rows = list(rows)
         self.geom_nulls = geom_nulls
@@ -878,6 +971,10 @@ class _FakeArcpy(object):
             if data.where_error:
                 raise RuntimeError("the source rejected the query")
             return _Cursor([(i,) for i in range(data.geom_nulls)])
+        if names == ["OID@", "SHAPE@"]:
+            if data.shapes is None:
+                raise RuntimeError("the shape column is locked")
+            return _Cursor(list(enumerate(data.shapes, 1)))
         if names == ["OID@"]:
             if data.count_error:
                 raise RuntimeError(data.count_error)
@@ -1687,6 +1784,70 @@ def self_test():
     check("main" in runpy.run_path(__file__, run_name="nullscan_imported"),
           "imported as a module, nothing runs and nothing exits")
 
+    # ---- --geometry
+    def geom(type, points=2, length=5.0, area=0.0, parts=1):
+        return argparse.Namespace(type=type, pointCount=points, length=length,
+                                  area=area, partCount=parts)
+
+    good = [geom("polyline"), geom("polygon", 4, 9.0, 3.0),
+            geom("point", 1, 0.0), geom("multipoint", 2, 0.0, 0.0, 2)]
+    check([shape_kind(g) for g in good] == ["", "", "", ""],
+          "a point has no length and a multipoint has parts, and both are fine")
+    check([shape_kind(g) for g in (
+        geom("polyline", 2, 0.0), geom("polygon", 4, 18.0, 0.0, 0),
+        geom("polygon", 4, 18.0, -3.0), geom("point", 0),
+        geom("polyline", parts=2), geom("polygon", 8, 9.0, 3.0, 2))]
+        == ["no length", "no area", "no area", "no points", "multipart",
+            "multipart"], "each odd shape gets its own kind  <-- pinned defect")
+
+    line_fields = [_Field("FID", "OID", False), _Field("Shape", "Geometry", False),
+                   _Field("NAME")]
+    odd = [geom("polyline")] + [geom("polyline", 2, 0.0)] * 7 \
+        + [None, geom("polyline", parts=2)]
+    split = [geom("polyline"), geom("polyline", parts=2)]
+
+    def lines_of(shapes, *flags):
+        fa = _FakeArcpy({"roads.shp": _Data(
+            line_fields, [(i, None, "x") for i in range(1 if shapes is None else len(shapes))],
+            where_error=True, shapes=shapes),
+            "t": _Data([_Field("N")], [("x",)])})
+        code = main(list(flags), fa)
+        return code, "\n".join(fa.messages)
+
+    code, text = lines_of(odd, "roads.shp")
+    check(code == 0 and "no length" not in text and "NULLs not checked in Shape" in text,
+          "without --geometry no shape is read, and the report says so")
+    code, text = lines_of(odd, "roads.shp", "--geometry")
+    check(code == 3 and "REFUSED: 8 feature(s) have no usable shape (1 null, 7 "
+          "no length)" in text and "7 no length  (OID 2, 3, 4, 5, 6, ...)" in text
+          and "1 multipart  (OID 10)" in text,
+          "a line with no length exits 3 and is named by object ID  <-- pinned defect")
+    check("1 null  (10.0%)" in text and "NULLs not checked" not in text,
+          "a NULL shape in a shapefile is counted  <-- pinned defect")
+    check(lines_of(odd, "roads.shp", "--geometry", "--max-null-pct", "Shape=10")[1]
+          .count("REFUSED") == 1, "a --max-null-pct on the shape column can now be judged")
+    code, text = lines_of(split, "roads.shp", "--geometry")
+    check(code == 0 and "1 multipart" in text and "clean" not in text
+          and "VERDICT: every feature has a shape with a size." in text,
+          "multipart is reported and never refused")
+    code, text = lines_of(good[:1], "roads.shp", "--geometry")
+    check(code == 0 and "    clean" in text, "good shapes read clean, exit 0")
+    code, text = lines_of(good[:1], "t", "--geometry")
+    check(code == 3 and "no geometry column" in text, "a table is refused, not passed")
+    code, text = lines_of([], "roads.shp", "--geometry")
+    check(code == 3 and "holds no rows" in text,
+          "an empty dataset is refused, because no shape was checked")
+    code, text = lines_of(None, "roads.shp", "--geometry")
+    check(code == 4 and "shapes not read (RuntimeError: the shape column is locked)"
+          in text, "shapes that cannot be read exit 4")
+    fa = _FakeArcpy({"r": _Data(line_fields, [(1, None, "x")], shapes=odd),
+                     "g": _Data(line_fields, [(1, None, "x")], shapes=good[:1])},
+                    projects={"p.aprx": _Aprx([_Map("M", [
+                        _Src(p, isFeatureLayer=True) for p in ("r", "g")])])})
+    check(main(["p.aprx", "--geometry"], fa) == 0
+          and "1 layer(s) with NULL, empty or multipart shapes." in fa.messages,
+          "a project scan counts the layers with odd shapes and only reports")
+
     # ---- the harness itself reports red
     lines = []
     c2, r2, e2, f2 = _harness(lines.append)
@@ -1748,6 +1909,11 @@ def _parse(argv):
                          "declared placeholder, a near-miss or off-domain. "
                          "Needs --placeholder or --check-domains and a "
                          "feature class or table path. Repeatable.")
+    ap.add_argument("--geometry", action="store_true",
+                    help="read every shape and count the NULL ones, lines with "
+                         "no length, polygons with no area and multipart "
+                         "features. A dataset scan exits 3 on all but "
+                         "multipart.")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the offline assertions and exit")
     return ap.parse_args(argv)
@@ -1783,8 +1949,9 @@ def main(argv=None, arcpy=None):
 
     if dataset:
         return scan_dataset(args.path, limits, plimits, tokens,
-                            args.check_domains, arcpy)
-    return scan_project(args.path, tokens, args.check_domains, arcpy)
+                            args.check_domains, arcpy, args.geometry)
+    return scan_project(args.path, tokens, args.check_domains, arcpy,
+                        args.geometry)
 
 
 if __name__ == "__main__":

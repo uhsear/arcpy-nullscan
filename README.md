@@ -66,9 +66,10 @@ nullscan.py C:\data\city.gdb\permits --placeholder "*=99999,N/A" --check-domains
 | `--placeholder FIELD=TOKEN[,TOKEN]` | Declare values that mean missing. `*` as the field covers every field. Repeatable. |
 | `--check-domains` | Also flag near-miss codes and off-domain values on every field that has a coded value domain. |
 | `--max-placeholder-pct FIELD=PCT` | Exit 3 when more than PCT percent of FIELD is a declared placeholder, a near-miss or off-domain. Needs `--placeholder` or `--check-domains`. Dataset path only. |
+| `--geometry` | Read every shape and count the ones that are NULL or have no size. See [Shapes](#shapes). |
 | `--self-test` | Run the offline assertions and exit. |
 
-Exit codes: `0` ran and read every source, `1` project has no maps, `2` no project or dataset found, `3` a limit was exceeded, `4` a layer, table or dataset could not be read, `64` bad arguments. Exit `4` is distinct from `3` on purpose: a nightly job that cannot read its input has not found clean data. The report still lists every `!` line, and the project footer counts them.
+Exit codes: `0` ran and read every source, `1` project has no maps, `2` no project or dataset found, `3` a limit was exceeded or `--geometry` found a feature with no usable shape, `4` a layer, table or dataset could not be read, `64` bad arguments. Exit `4` is distinct from `3` on purpose: a nightly job that cannot read its input has not found clean data. The report still lists every `!` line, and the project footer counts them.
 
 Some codes are shared. The argument parser exits `2` on an unknown flag. An uncaught error and a missing arcpy both exit `1`. A zero-byte `.aprx` prints the "No open project" text and exits `2`, which hides the real cause.
 
@@ -110,6 +111,34 @@ permits  (8 rows)
 Field names are matched without regard to case in `--placeholder`, `--max-null-pct` and `--max-placeholder-pct`. A `--placeholder` or limit that names no field is reported, never ignored: `--placeholder` prints a note, in a dataset scan and in a project scan, and the limits refuse. In a project scan the note appears when no scanned layer or table has the field. A joined layer lists its fields under qualified names, so `--placeholder lookup.STATUS=99999` reaches a joined field and `STATUS=99999` does not.
 
 `--max-placeholder-pct` refuses a field that was never examined, which means no token names it and no coded domain was read. Such a limit could never report red, so nullscan will not let it pass. `--max-null-pct` does the same for a field whose NULLs were never read: a Blob, Raster or Geometry column, or a `NOT NULL` field that is not text.
+
+## Shapes
+
+A feature can have a shape and still have nothing to draw or route along. `--geometry` reads every shape and counts these, with up to five object IDs each:
+
+| Kind | What it is | Refused |
+|---|---|---|
+| `null` | No shape at all | yes |
+| `no points` | A shape with no points | yes |
+| `no length` | A line whose length is 0 | yes |
+| `no area` | A polygon whose area is 0 or less | yes |
+| `multipart` | A line or polygon with more than one part | no, only reported |
+
+A dataset scan exits `3` when it finds a refused kind. It also exits `3` for a table with no geometry column and for a dataset with no rows. A project scan only reports. A run on a shapefile that GDAL wrote:
+
+```
+$ nullscan.py lines.shp --geometry
+
+lines.shp  (5 rows)
+    shapes                            2 null  (OID 3, 4)
+    shapes                            1 no length  (OID 1)
+    shapes                            1 multipart  (OID 2)
+    Shape                             2 null  (40.0%)
+
+REFUSED: 3 feature(s) have no usable shape (2 null, 1 no length)
+```
+
+A shapefile's shape column says that it cannot be NULL, and it rejects the `IS NULL` query. So without `--geometry` the report says only that its NULL shapes were not checked. When a feature class is written through an arcpy cursor, arcpy stores a line with no length as NULL. The other kinds arrive from other software.
 
 ## Reading the output
 
@@ -232,6 +261,8 @@ Two approaches lost and were dropped. Per-field `IS NULL` pushdown took 1255 ms,
 
 **Path labels are cosmetic on Linux.** The label is the part after the last path separator. A backslash path on Linux keeps its whole text as the label (`a\b` stays `a\b`). Linux has no arcpy, so only the self-test meets this.
 
+**`--geometry` is slow and judges a feature as a whole.** It reads the full shape of every row, which the table under Performance shows to be about 30 times slower than the NULL query. A multipart line with one part of no length is reported as multipart, not as `no length`. arcpy returned NULL for every empty shape in the test data, so `no points` was only seen in the self-test. When the shapes cannot be read, the source exits `4` and its other counts are not shown.
+
 **Range domains are skipped.** A range domain has no codes to compare with, so only a declared token can flag a value in such a field.
 
 **A near-miss is a guess.** It means "equal to a code once spacing, case and leading zeros are ignored". Two codes with the same key, such as `A` and `a`, share one near-miss target, the first in the domain.
@@ -275,10 +306,10 @@ PASS  a unique prefix --check-d is refused  <-- pinned defect
 PASS  a unique prefix --max-placeholder is refused  <-- pinned defect
 ...
 --------------------------------------------------------------------
-238 assertions, 0 failed
+250 assertions, 0 failed
 ```
 
-The count is the same on Windows Python 3.13 (`C:\Python313`, and the Pro 3.6 environment with arcpy installed) and on Linux Python 3.12, which has no arcpy. The tests never import the real arcpy, so no assertion depends on it.
+The count is the same on Windows Python 3.13 and 3.9, and on Linux Python 3.12, which has no arcpy. The tests never import the real arcpy, so no assertion depends on it.
 
 Branch coverage is 100%, measured with `coverage run --branch nullscan.py --self-test`.
 
@@ -295,7 +326,7 @@ Esri documentation, read on 2026-10-22:
 - [Dataset properties](https://doc.esri.com/en/arcgis-pro/latest/arcpy/functions/dataset-properties.html): `workspace` "Returns a `Describe` object with the properties of the input dataset's workspace." The [Describe object page](https://doc.esri.com/en/arcgis-pro/latest/arcpy/functions/describe-object-properties.html) gives `catalogPath` as "The path of the data." nullscan reads `Describe(path).workspace.catalogPath`, and a real run confirmed that it reaches the geodatabase from a feature class inside a feature dataset.
 - [Attribute domains overview](https://doc.esri.com/en/arcgis-pro/latest/help/data/geodatabases/overview/an-overview-of-attribute-domains.html): coded value domains "specify a valid set of values for an attribute", and subtypes can each have different domains. The page does not say whether stored values are checked.
 
-Real runs, on ArcGIS Pro 3.6 against synthetic data: the dataset scan with tokens, with `--check-domains`, with both, with `--max-placeholder-pct` passing and refusing, a feature class in a feature dataset, a `.dbf` with declared tokens, a Single field holding `-9999.9`, a table with a Blob column, `--max-null-pct` typed in another case and on a `NOT NULL` number, a 250-row decimal-limit boundary, and a saved project with a join, a typo in a declared field and a moved geodatabase. The stand-in arcpy covers the remaining paths, including exit `4` for a single dataset.
+Real runs, on ArcGIS Pro 3.6 against synthetic data: the dataset scan with tokens, with `--check-domains`, with both, with `--max-placeholder-pct` passing and refusing, a feature class in a feature dataset, a `.dbf` with declared tokens, a Single field holding `-9999.9`, a table with a Blob column, `--max-null-pct` typed in another case and on a `NOT NULL` number, a 250-row decimal-limit boundary, and a saved project with a join, a typo in a declared field and a moved geodatabase. `--geometry` ran on ArcGIS Pro 3.8 against shapefiles and a point feature class that GDAL wrote, and against a file geodatabase that arcpy wrote. The stand-in arcpy covers the remaining paths, including exit `4` for a single dataset.
 
 ## Contributing
 
